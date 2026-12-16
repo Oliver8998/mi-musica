@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mi Musica</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0f0f12;color:#eee;font-family:system-ui,sans-serif}
+.app{max-width:720px;margin:0 auto;padding:16px}
+h1{font-size:22px;margin-bottom:12px}
+.config{display:flex;flex-direction:column;gap:8px;margin-bottom:12px}
+.config.oculta{display:none}
+input{background:#1c1c22;border:1px solid #333;color:#eee;padding:10px;border-radius:8px;font-size:15px}
+button{background:#1c1c22;border:1px solid #333;color:#eee;padding:10px 14px;border-radius:8px;font-size:15px;cursor:pointer}
+button:active{background:#2a2a33}
+.principal{background:#e33;border-color:#e33;font-weight:600}
+.video{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:10px;overflow:hidden}
+.video iframe{position:absolute;inset:0;width:100%;height:100%}
+.now{margin-top:12px;font-size:17px;font-weight:600;min-height:22px}
+.pos{color:#999;font-size:13px;margin-top:4px}
+.controls{display:flex;gap:8px;margin-top:12px}
+.controls button{flex:1;font-size:20px}
+.barra{display:flex;justify-content:space-between;align-items:center;margin-top:16px}
+.info{color:#999;font-size:13px}
+ol{list-style:none;margin-top:8px;max-height:45vh;overflow-y:auto;border:1px solid #222;border-radius:10px}
+li{padding:10px 12px;border-bottom:1px solid #1d1d22;cursor:pointer;font-size:14px;display:flex;gap:10px}
+li span{color:#666;min-width:34px}
+li.actual{background:#2a1515;color:#f66;font-weight:600}
+li.hecha{color:#666}
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>Mi Musica</h1>
+  <div class="config" id="config">
+    <input id="playlistInput" placeholder="enlace o id de la playlist">
+    <input id="keyInput" placeholder="api key de youtube (opcional, para mas de 200 canciones)">
+    <button class="principal" id="loadBtn">Cargar playlist</button>
+  </div>
+  <div class="video"><div id="player"></div></div>
+  <div class="now" id="now">carga una playlist para empezar</div>
+  <div class="pos" id="pos"></div>
+  <div class="controls">
+    <button id="prevBtn">⏮</button>
+    <button id="playBtn">⏯</button>
+    <button id="nextBtn">⏭</button>
+    <button id="shuffleBtn">🔀</button>
+  </div>
+  <div class="barra">
+    <div class="info" id="info"></div>
+    <button id="configBtn">⚙</button>
+  </div>
+  <ol id="list"></ol>
+</div>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $ = id => document.getElementById(id);
+let player, listo = false, esperandoLista = null, erroresSeguidos = 0;
+let state = { playlist: '', key: '', ids: [], titles: {}, order: [], pos: 0 };
+try { const s = JSON.parse(localStorage.getItem('mimusica')); if (s) state = Object.assign(state, s); } catch (e) {}
+
+function guardar() { try { localStorage.setItem('mimusica', JSON.stringify(state)); } catch (e) {} }
+function info(t) { $('info').textContent = t; }
+function sacarId(t) { t = t.trim(); const m = t.match(/[?&]list=([\w-]+)/); return m ? m[1] : t; }
+function actual() { return state.order[state.pos]; }
+
+function barajar(a) {
+  const c = a.slice();
+  for (let i = c.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [c[i], c[j]] = [c[j], c[i]];
+  }
+  return c;
+}
+
+function nuevaVuelta(ultima) {
+  const o = barajar(state.ids);
+  if (o.length > 1 && o[0] === ultima) {
+    const j = 1 + Math.floor(Math.random() * (o.length - 1));
+    [o[0], o[j]] = [o[j], o[0]];
+  }
+  state.order = o;
+  state.pos = 0;
+  guardar();
+}
+
+function onYouTubeIframeAPIReady() {
+  player = new YT.Player('player', {
+    width: '100%', height: '100%',
+    playerVars: { playsinline: 1, rel: 0 },
+    events: {
+      onReady: () => {
+        listo = true;
+        if (state.order.length) {
+          player.cueVideoById(actual());
+          $('config').classList.add('oculta');
+          info(state.ids.length + ' canciones');
+          pintar();
+        }
+      },
+      onStateChange: cambioEstado,
+      onError: () => {
+        if (esperandoLista) return;
+        erroresSeguidos++;
+        if (erroresSeguidos > 10) { info('demasiadas canciones fallan seguidas, revisa la playlist'); return; }
+        siguiente();
+      }
+    }
+  });
+}
+
+function cambioEstado(e) {
+  if (e.data === YT.PlayerState.ENDED) siguiente();
+  if (e.data === YT.PlayerState.PLAYING) {
+    erroresSeguidos = 0;
+    const d = player.getVideoData();
+    if (d && d.video_id && d.title && !state.titles[d.video_id]) {
+      state.titles[d.video_id] = d.title;
+      guardar();
+      pintar();
+    }
+  }
+}
+
+function desdeReproductor(id) {
+  return new Promise((res, rej) => {
+    esperandoLista = true;
+    player.cuePlaylist({ listType: 'playlist', list: id });
+    let intentos = 0;
+    const t = setInterval(() => {
+      intentos++;
+      const l = player.getPlaylist && player.getPlaylist();
+      if (l && l.length) { clearInterval(t); esperandoLista = null; res(l.slice()); }
+      else if (intentos > 50) { clearInterval(t); esperandoLista = null; rej(); }
+    }, 300);
+  });
+}
+
+async function desdeApi(id, key) {
+  const ids = [], titles = {};
+  let page = '';
+  do {
+    const url = 'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&maxResults=50&playlistId=' + id + '&key=' + key + (page ? '&pageToken=' + page : '');
+    const d = await (await fetch(url)).json();
+    if (d.error) throw d.error;
+    for (const it of d.items) {
+      const t = it.snippet.title;
+      if (t === 'Deleted video' || t === 'Private video') continue;
+      const v = it.snippet.resourceId.videoId;
+      if (!titles[v]) { ids.push(v); titles[v] = t; }
+    }
+    page = d.nextPageToken || '';
+  } while (page);
+  return { ids, titles };
+}
+
+async function cargar() {
+  if (!listo) { info('espera un segundo, el reproductor aun no esta listo'); return; }
+  const id = sacarId($('playlistInput').value);
+  const key = $('keyInput').value.trim();
+  if (!id) { info('pega el enlace de la playlist'); return; }
+  info('cargando playlist...');
+  try {
+    let ids, titles = {};
+    if (key) ({ ids, titles } = await desdeApi(id, key));
+    else ids = await desdeReproductor(id);
+    if (!ids.length) { info('no se han encontrado canciones'); return; }
+    state.playlist = id;
+    state.key = key;
+    state.ids = ids;
+    state.titles = titles;
+    nuevaVuelta(null);
+    $('config').classList.add('oculta');
+    info(ids.length + ' canciones');
+    reproducir();
+  } catch (e) {
+    info('no se ha podido cargar, mira que la playlist sea publica u oculta');
+  }
+}
+
+function reproducir() {
+  if (!state.order.length) return;
+  player.loadVideoById(actual());
+  guardar();
+  pintar();
+}
+
+function siguiente() {
+  if (!state.order.length) return;
+  const ultima = actual();
+  state.pos++;
+  if (state.pos >= state.order.length) nuevaVuelta(ultima);
+  reproducir();
+}
+
+function anterior() {
+  if (!state.order.length) return;
+  if (player.getCurrentTime && player.getCurrentTime() > 3) { player.seekTo(0, true); return; }
+  state.pos = Math.max(0, state.pos - 1);
+  reproducir();
+}
+
+function playPausa() {
+  if (!state.order.length) return;
+  if (player.getPlayerState() === YT.PlayerState.PLAYING) player.pauseVideo();
+  else player.playVideo();
+}
+
+function titulo(id) { return state.titles[id] || 'cancion ' + id; }
+
+function pintar() {
+  if (!state.order.length) return;
+  $('now').textContent = titulo(actual());
+  $('pos').textContent = (state.pos + 1) + ' / ' + state.order.length + ' en esta vuelta';
+  const ol = $('list');
+  ol.innerHTML = '';
+  state.order.forEach((id, i) => {
+    const li = document.createElement('li');
+    if (i === state.pos) li.className = 'actual';
+    else if (i < state.pos) li.className = 'hecha';
+    li.innerHTML = '<span>' + (i + 1) + '</span>';
+    li.appendChild(document.createTextNode(titulo(id)));
+    li.onclick = () => { state.pos = i; reproducir(); };
+    ol.appendChild(li);
+  });
+  const a = ol.querySelector('.actual');
+  if (a) ol.scrollTop = a.offsetTop - ol.offsetTop - 60;
+}
+
+$('playlistInput').value = state.playlist ? 'https://www.youtube.com/playlist?list=' + state.playlist : '';
+$('keyInput').value = state.key;
+$('loadBtn').onclick = cargar;
+$('nextBtn').onclick = siguiente;
+$('prevBtn').onclick = anterior;
+$('playBtn').onclick = playPausa;
+$('shuffleBtn').onclick = () => { if (state.order.length) { nuevaVuelta(actual()); reproducir(); } };
+$('configBtn').onclick = () => $('config').classList.toggle('oculta');
+</script>
+</body>
+</html>
